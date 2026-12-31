@@ -1,247 +1,694 @@
 <?php
 
-    namespace CodePunker\Cli;
+declare(strict_types=1);
 
-    use Codepunker\Cipher\OpenSsl as OpenSsl;
-    use Codepunker\Cli\CliHacker;
-    use OTPHP\TOTP;
+namespace Codepunker\Cli;
 
-    /**
-     * executes actions based on menu selection
-     */
-    class Runner
+use Codepunker\Cipher\Crypto;
+use Codepunker\GoogleDrive\GoogleDriveInteractor;
+use Codepunker\Vault\VaultManager;
+use Google\Service\Drive\DriveFile;
+use OTPHP\InternalClock;
+use OTPHP\TOTP;
+
+/**
+ * Executes vault actions for the CLI menu using a single session master password.
+ */
+class Runner
+{
+    private const OTP_FILE = 'otp_secrets.json';
+
+    private GoogleDriveInteractor $drive;
+    private VaultManager $vault;
+    private Editor $editor;
+
+    private ?string $masterPassword = null;
+
+    private bool $remoteSynced = false;
+
+    /** @var array<string, DriveFile> Map of vault-relative path => DriveFile */
+    private array $remoteFiles = [];
+
+    /** @var array<string, string> Map of "{fileId}:{modifiedTime}" => raw ciphertext */
+    private array $remoteContentCache = [];
+
+    private ?string $activeFile = null;
+
+    public function __construct(
+        GoogleDriveInteractor $drive,
+        VaultManager $vault,
+        Editor $editor
+    ) {
+        $this->drive = $drive;
+        $this->vault = $vault;
+        $this->editor = $editor;
+    }
+
+    public function __destruct()
     {
-        static $pass = null;
+        $this->clearPassword();
+    }
 
-        /**
-         * * decrypts the remote with the provided password
-         * * if pass is correct remembers the password
-         * * allows to search via regex or download the decrypted file
-         * @return void
-         */
-        static function decrypt()
-        {
-            global $menu;
-            global $google_drive_file_content;
-            $key = (is_null(self::$pass)) ? CliHacker::pass() : self::$pass;
-            try {
-                $new_file_content = OpenSsl::decrypt($key, $google_drive_file_content);
-                self::$pass = $key;
-            } catch (\Exception $e) {
-                self::$pass = null;
-                echo CliHacker::style(PHP_EOL . "====" . PHP_EOL . $e->getMessage() . "... Enter to search again", "red");
-                return;
-            }
+    public function isRemoteSynced(): bool
+    {
+        return $this->remoteSynced;
+    }
 
-            stream_set_blocking(STDIN, true);
-            /** @var \PhpSchool\CliMenu\CliMenu $menu */
-            $result = $menu->askText()
-                ->setPromptText('Type what you want to search for or "download" to download the entire file')
-                ->setPlaceholderText('/regex|download/i')
-                ->ask();
+    public function requirePassword(bool $confirmIfNew = false): string
+    {
+        if ($this->masterPassword !== null) {
+            return $this->masterPassword;
+        }
 
-            $tosearch = trim($result->fetch());
+        $password = CliHacker::pass(false, 'Master password: ');
+        if ($password === '') {
+            throw new \RuntimeException('Password cannot be empty.');
+        }
 
-            if ($tosearch=='download') {
-                file_put_contents(__DIR__ . '/' . __FILE_NAME__, $new_file_content);
-                echo CliHacker::style(PHP_EOL . "====" . PHP_EOL . "File downloaded...", "green+bold");
-            } else {
-                $fileasarray = explode(PHP_EOL, $new_file_content);
-                foreach ($fileasarray as $i => $k) {
-                    try {
-                        $search_outcome = preg_match($tosearch, $k);
-                    } catch (\Throwable $th) {
-                        echo CliHacker::style("Wrong regular expression... Hit enter to search again", "red") . PHP_EOL;
-                        return;
-                    }
-                    if ($search_outcome === 1) {
-                        for ($a=1; $a <= __LINES_BUFFER__; $a++) {
-                            if (!isset($fileasarray[$i-$a])) {
-                                break;
-                            }
-                            if (empty(trim($fileasarray[$i-$a]))) {
-                                continue;
-                            }
-                            echo $fileasarray[$i-$a] . PHP_EOL . "-------" . PHP_EOL;
-                        }
-
-                        echo CliHacker::style("Found {$tosearch} on line {$i}:", "yellow+bold") . PHP_EOL;
-                        echo CliHacker::style($k, "green") . PHP_EOL;
-
-                        for ($a=1; $a <= __LINES_BUFFER__; $a++) {
-                            if (!isset($fileasarray[$i+$a])) {
-                                break;
-                            }
-                            if (empty(trim($fileasarray[$i+$a]))) {
-                                continue;
-                            }
-                            echo $fileasarray[$i+$a] . PHP_EOL . "-------" . PHP_EOL;
-                        }
+        if ($confirmIfNew) {
+            $confirm = CliHacker::pass(true, 'Confirm master password: ');
+            if (!hash_equals($password, $confirm)) {
+                if (function_exists('sodium_memzero')) {
+                    sodium_memzero($password);
+                    if ($confirm !== '') {
+                        sodium_memzero($confirm);
                     }
                 }
-
-                echo CliHacker::style(PHP_EOL . "====" . PHP_EOL . "Search finished ... Enter to search again", "green+bold");
+                throw new \RuntimeException('Passwords do not match.');
+            }
+            if ($confirm !== '' && function_exists('sodium_memzero')) {
+                sodium_memzero($confirm);
             }
         }
 
-        static function encrypt()
-        {
-            global $menu;
-            global $google_drive_service;
-            global $google_drive_file;
+        $this->masterPassword = $password;
+        return $this->masterPassword;
+    }
 
-            $key = CliHacker::pass();
-            $key2 = CliHacker::pass(true);
-
-            if ($key !== $key2) {
-                die("Passwords didn't match. File remains unchanged" . PHP_EOL);
+    public function clearPassword(): void
+    {
+        if (is_string($this->masterPassword)) {
+            if ($this->masterPassword !== '' && function_exists('sodium_memzero')) {
+                sodium_memzero($this->masterPassword);
             }
-
-            if(file_exists(__DIR__ . '/' . __FILE_NAME__) && is_readable(__DIR__ . '/' . __FILE_NAME__)) {
-                $file_content_local = file_get_contents(__DIR__ . '/' . __FILE_NAME__);
-            } else {
-                echo CliHacker::style("Lcoal file doesn't exist." . PHP_EOL, "red");
-                return;
-            }
-            $new_file_content = OpenSsl::encrypt($file_content_local, $key);
-
-            stream_set_blocking(STDIN, true);
-            /** @var \PhpSchool\CliMenu\CliMenu $menu */
-            $result = $menu->askText()
-                ->setPromptText('File encrypted. Want to push it to drive ? (yes/no)')
-                ->setPlaceholderText('')
-                ->ask();
-
-            $push = trim($result->fetch());
-            do {
-                if ($push == 'yes') {
-                    /** @var \Google_Service_Drive_DriveFile $google_drive_file */
-                    $google_drive_service->updateFile($google_drive_file, (string)$new_file_content);
-                    echo CliHacker::style(PHP_EOL . "====" . PHP_EOL . "File updated on google drive.", "green+bold");
-                } elseif ($push == 'no') {
-                    file_put_contents(__DIR__ . '/' . __FILE_NAME__, $new_file_content);
-                    echo CliHacker::style(PHP_EOL . "====" . PHP_EOL . "File updated on local storage.", "green+bold");
-                } else {
-                    echo CliHacker::style("What ?" . PHP_EOL, "red");
-                }
-            } while (!in_array($push, ['yes', 'no']));
-        }
-
-        static function initialFileDownload()
-        {
-            global $menu;
-            global $google_drive_service;
-            global $google_drive_file;
-            global $google_drive_file_content;
-
-            //download the encrypted file from google drive
-            try {
-                $google_drive_file = $google_drive_service->findFiles([
-                    'q'         => "name contains '" . __FILE_NAME__ . "' and trashed = false",
-                    'orderBy'   => "modifiedTime desc",
-                    'spaces'    => "drive"
-                ], $expected = 1);
-                $google_drive_file_content = $google_drive_service->downloadFile($google_drive_file->id);
-                /** @var \PhpSchool\CliMenu\CliMenu $menu */
-                $menu->close();
-                init();
-            } catch (\Exception $e) {
-                print "File not found: " . $e->getMessage() . PHP_EOL;
-                print PHP_EOL;
-                print "If this is the first time you opened this app, select initial file upload" . PHP_EOL;
-                die;
-            }
-        }
-
-        static function initialFileUpload()
-        {
-            global $menu;
-            global $google_drive_service;
-            global $google_drive_file;
-
-            stream_set_blocking(STDIN, true);
-            /** @var \PhpSchool\CliMenu\CliMenu $menu */
-            $result = $menu->askText()
-                ->setPromptText('This will overwrite any existing encrypted file. Are you sure you want to do this ? (Yes/No)')
-                ->setPlaceholderText('')
-                ->ask();
-
-            $answer = strtolower(trim($result->fetch()));
-            if($answer=='yes') {               
-                $key = CliHacker::pass();
-                $key2 = CliHacker::pass(true);
-
-                if ($key !== $key2) {
-                    die("Passwords didn't match." . PHP_EOL);
-                }
-
-                if(file_exists(__DIR__ . '/' . __FILE_NAME__) && is_readable(__DIR__ . '/' . __FILE_NAME__)) {
-                    $file_content_local = file_get_contents(__DIR__ . '/' . __FILE_NAME__);
-                    $new_file_content = OpenSsl::encrypt($file_content_local, $key);
-    
-                    $google_drive_service->uploadNewFile($new_file_content);
-                    echo CliHacker::style(PHP_EOL . "====" . PHP_EOL . "File uploaded on google drive. Now you can load it.", "green+bold");
-                } else {
-                    die("File is missing. Bailed out..." . PHP_EOL);
-                }
-            } else {
-                die("Bailed out..." . PHP_EOL);
-            }
-
-        }
-
-        static function add()
-        {
-            global $menu;
-            global $google_drive_file_content;
-            global $google_drive_service;
-            global $google_drive_file;
-
-            $key = CliHacker::pass();
-            try {
-                $new_file_content = OpenSsl::decrypt($key, $google_drive_file_content);
-            } catch (\Exception $e) {
-                echo CliHacker::style(PHP_EOL . "====" . PHP_EOL . $e->getMessage() . "... Hit Enter to try again", "red");
-                return;
-            }
-
-            stream_set_blocking(STDIN, true);
-            /** @var \PhpSchool\CliMenu\CliMenu $menu */
-            $result = $menu->askText()
-                ->setPromptText('Type what you want added to the file')
-                ->setPlaceholderText('')
-                ->ask();
-
-            $toadd = trim($result->fetch());
-            $new_file_content .= "\n\n================\n\n\n{$toadd}\n";
-
-            $new_file_content = OpenSsl::encrypt($new_file_content, $key);
-
-            /** @var \Google_Service_Drive_DriveFile $google_drive_file */
-            $google_drive_service->updateFile($google_drive_file, (string)$new_file_content);
-
-            echo CliHacker::style(PHP_EOL . "Done! File Updated " . PHP_EOL, "green+bold");
-        }
-
-        static function totp()
-        {
-            global $menu;
-            if(!file_exists(__DIR__ . '/otp_secrets.json') || !is_readable(__DIR__ . '/otp_secrets.json')) {
-                echo CliHacker::style("The otp_secrets.json file is missing ... Hit Enter to try again", "red");
-                return;
-            }
-            $secrets = json_decode(file_get_contents(__DIR__ . '/otp_secrets.json'), true);
-            foreach($secrets as $provider => $secret) {
-                $otp = TOTP::createFromSecret($secret, new \OTPHP\InternalClock());
-        
-                $timecode = (int) floor(time()/$otp->getPeriod());
-                $next_otp_at = ($timecode+1)*$otp->getPeriod();
-        
-                $remaining_time = $next_otp_at - time();       
-                $current_otp = $otp->now();
-                $next_otp = $otp->at($next_otp_at);
-
-                echo CliHacker::style("{$provider}:", "green+bold") . CliHacker::style(" {$current_otp}. Expires in {$remaining_time}s. Then:  {$next_otp}", "red" ) . PHP_EOL;
-            }
+            $this->masterPassword = null;
         }
     }
+
+    public function refreshRemoteFiles(): void
+    {
+        $this->remoteContentCache = [];
+        $this->drive->clearFolderCache();
+
+        $this->remoteFiles = $this->drive->listManagedFiles();
+        $this->remoteSynced = true;
+
+        $this->ensureValidActiveFile();
+    }
+
+    public function initLocalFallback(): void
+    {
+        $this->remoteSynced = false;
+        $this->ensureValidActiveFile();
+    }
+
+    /**
+     * @return array<string, string> Map of vault-relative path => 'synced' | 'local only' | 'drive only'
+     */
+    public function getAllFiles(): array
+    {
+        $map = [];
+        $localFiles = $this->vault->listFiles();
+        $localSet = array_fill_keys($localFiles, true);
+
+        foreach (array_keys($this->remoteFiles) as $remotePath) {
+            $map[$remotePath] = isset($localSet[$remotePath]) ? 'synced' : 'drive only';
+        }
+
+        foreach ($localFiles as $localPath) {
+            if (!isset($map[$localPath])) {
+                $map[$localPath] = 'local only';
+            }
+        }
+
+        ksort($map, SORT_STRING);
+
+        return $map;
+    }
+
+    public function getActiveFile(): ?string
+    {
+        return $this->activeFile;
+    }
+
+    public function setActiveFile(string $relativePath): void
+    {
+        $this->activeFile = $relativePath;
+    }
+
+    public function getSummaryLine(): string
+    {
+        $all = $this->getAllFiles();
+        $localCount = count($this->vault->listFiles());
+        $remoteCount = count($this->remoteFiles);
+        $offlineTag = $this->remoteSynced ? '' : ' [DRIVE OFFLINE]';
+
+        if ($this->activeFile === null) {
+            return "Active: (none) | Vault: {$localCount} local, {$remoteCount} remote{$offlineTag}";
+        }
+
+        $status = $all[$this->activeFile] ?? 'missing';
+        return "Active: {$this->activeFile} [{$status}] | Vault: {$localCount} local, {$remoteCount} remote{$offlineTag}";
+    }
+
+    public function decryptAndSearch(): void
+    {
+        $target = $this->activeFile;
+        if ($target === null) {
+            echo CliHacker::style('No active file selected.', 'red') . PHP_EOL;
+            return;
+        }
+
+        if (!isset($this->remoteFiles[$target])) {
+            echo CliHacker::style("'{$target}' is not on Google Drive yet. Encrypt & push it first.", 'yellow') . PHP_EOL;
+            return;
+        }
+
+        $plaintext = $this->decryptRemoteFile($target);
+        $query = CliHacker::prompt('Search text or /regex/flags');
+        if ($query === '') {
+            echo CliHacker::style('Empty search query.', 'yellow') . PHP_EOL;
+            return;
+        }
+
+        $isRegex = preg_match('/^\/.+\/[imsxuADSUXJu]*$/', $query) === 1;
+        $pattern = $isRegex ? $query : '/' . preg_quote($query, '/') . '/i';
+
+        $lines = preg_split("/\r\n|\n|\r/", $plaintext) ?: [];
+        $lineCount = count($lines);
+        $buffer = __LINES_BUFFER__;
+        $matches = 0;
+
+        echo PHP_EOL;
+        foreach ($lines as $i => $line) {
+            try {
+                $outcome = preg_match($pattern, $line);
+            } catch (\Throwable $e) {
+                echo CliHacker::style('Invalid regular expression: ' . $e->getMessage(), 'red') . PHP_EOL;
+                return;
+            }
+
+            if ($outcome === false) {
+                echo CliHacker::style('Regular expression error: ' . preg_last_error_msg(), 'red') . PHP_EOL;
+                return;
+            }
+
+            if ($outcome !== 1) {
+                continue;
+            }
+
+            $matches++;
+            echo CliHacker::style("--- Match #{$matches} (line " . ($i + 1) . ') ---', 'yellow+bold') . PHP_EOL;
+
+            $start = max(0, $i - $buffer);
+            $end = min($lineCount - 1, $i + $buffer);
+
+            for ($j = $start; $j < $i; $j++) {
+                if (trim($lines[$j]) !== '') {
+                    echo CliHacker::style(($j + 1) . ': ', 'dim') . $lines[$j] . PHP_EOL;
+                }
+            }
+
+            echo CliHacker::style(($i + 1) . ': ' . $line, 'green+bold') . PHP_EOL;
+
+            for ($j = $i + 1; $j <= $end; $j++) {
+                if (trim($lines[$j]) !== '') {
+                    echo CliHacker::style(($j + 1) . ': ', 'dim') . $lines[$j] . PHP_EOL;
+                }
+            }
+
+            echo PHP_EOL;
+        }
+
+        if ($matches === 0) {
+            echo CliHacker::style("No matches found for {$query}.", 'yellow') . PHP_EOL;
+        } else {
+            echo CliHacker::style("Search finished: {$matches} matching line(s).", 'cyan+bold') . PHP_EOL;
+        }
+    }
+
+    public function openInEditor(): void
+    {
+        $target = $this->activeFile;
+        if ($target === null) {
+            echo CliHacker::style('No active file selected.', 'red') . PHP_EOL;
+            return;
+        }
+
+        if (!isset($this->remoteFiles[$target])) {
+            echo CliHacker::style("'{$target}' is local only (not yet on Google Drive).", 'yellow') . PHP_EOL;
+            if ($this->safeLocalExists($target) && CliHacker::confirm('Encrypt and push it to Google Drive first?', true)) {
+                $this->encryptAndPush($target, false);
+                if (!isset($this->remoteFiles[$target])) {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+
+        $plaintext = $this->decryptRemoteFile($target);
+        echo CliHacker::style("Opening {$target} in vim (zero-persistence mode)...", 'cyan+bold') . PHP_EOL;
+
+        $result = $this->editor->editContent($target, $plaintext);
+
+        if (!$result['changed']) {
+            echo CliHacker::style('No changes detected. Temporary file securely deleted.', 'green') . PHP_EOL;
+            return;
+        }
+
+        echo CliHacker::style("Changes detected in {$target}.", 'yellow+bold') . PHP_EOL;
+        if (!CliHacker::confirm("Re-encrypt and push updated {$target} to Google Drive?", true)) {
+            echo CliHacker::style('Changes discarded. Temporary file securely deleted.', 'yellow') . PHP_EOL;
+            return;
+        }
+
+        $this->requirePassword(false);
+        $encrypted = Crypto::encrypt($result['content'], (string) $this->masterPassword);
+        $this->storeRemoteFile($target, $encrypted);
+
+        echo CliHacker::style("Updated {$target} encrypted and pushed to Google Drive.", 'green+bold') . PHP_EOL;
+
+        $this->syncLocalCopyAfterRemoteEdit($target, $result['content']);
+    }
+
+    public function decryptAndDownload(?string $relativePath = null): void
+    {
+        $target = $relativePath ?? $this->activeFile;
+        if ($target === null) {
+            echo CliHacker::style('No active file selected.', 'red') . PHP_EOL;
+            return;
+        }
+
+        if (!isset($this->remoteFiles[$target])) {
+            echo CliHacker::style("'{$target}' does not exist on Google Drive.", 'red') . PHP_EOL;
+            return;
+        }
+
+        if (!$this->validateDownloadTarget($target)) {
+            return;
+        }
+
+        if ($this->vault->exists($target) && !CliHacker::confirm("Overwrite local vault/{$target}?", false)) {
+            echo CliHacker::style('Download cancelled.', 'yellow') . PHP_EOL;
+            return;
+        }
+
+        $plaintext = $this->decryptRemoteFile($target);
+        $this->vault->writeFile($target, $plaintext, 0600);
+        echo CliHacker::style("Decrypted and saved to vault/{$target} (0600).", 'green+bold') . PHP_EOL;
+    }
+
+    public function decryptAndDownloadAll(): void
+    {
+        if (empty($this->remoteFiles)) {
+            echo CliHacker::style('No files found on Google Drive.', 'yellow') . PHP_EOL;
+            return;
+        }
+
+        echo 'Files on Google Drive:' . PHP_EOL;
+        foreach (array_keys($this->remoteFiles) as $path) {
+            $tag = '';
+            try {
+                $this->vault->resolvePath($path);
+                if ($this->vault->findCaseConflict($path) !== null) {
+                    $tag = ' (case conflict - will skip)';
+                } elseif ($this->vault->exists($path)) {
+                    $tag = ' (will overwrite)';
+                }
+            } catch (\InvalidArgumentException) {
+                $tag = ' (invalid local name - will skip)';
+            }
+            echo "  - {$path}{$tag}" . PHP_EOL;
+        }
+
+        if (!CliHacker::confirm('Decrypt and download ALL valid files into vault/?', false)) {
+            echo CliHacker::style('Cancelled.', 'yellow') . PHP_EOL;
+            return;
+        }
+
+        $this->requirePassword(false);
+
+        $count = 0;
+        $skipped = 0;
+        foreach (array_keys($this->remoteFiles) as $path) {
+            if (!$this->validateDownloadTarget($path, true)) {
+                $skipped++;
+                continue;
+            }
+
+            try {
+                $plaintext = $this->decryptRemoteFile($path);
+                $this->vault->writeFile($path, $plaintext, 0600);
+                echo CliHacker::style("  [OK] {$path}", 'green') . PHP_EOL;
+                $count++;
+            } catch (\Throwable $e) {
+                echo CliHacker::style("  [ERR] {$path}: " . $e->getMessage(), 'red') . PHP_EOL;
+                $skipped++;
+                if ($e->getCode() === Crypto::ERR_AUTH_FAILED) {
+                    echo CliHacker::style('Aborting remaining downloads due to authentication failure.', 'red+bold') . PHP_EOL;
+                    break;
+                }
+            }
+        }
+
+        echo CliHacker::style("Downloaded {$count} file(s) to vault/ (0600), skipped/failed {$skipped}.", 'green+bold') . PHP_EOL;
+    }
+
+    public function appendToActiveFile(): void
+    {
+        $target = $this->activeFile;
+        if ($target === null) {
+            echo CliHacker::style('No active file selected.', 'red') . PHP_EOL;
+            return;
+        }
+
+        if (!isset($this->remoteFiles[$target])) {
+            echo CliHacker::style("'{$target}' is not on Google Drive yet. Encrypt & push it first.", 'yellow') . PHP_EOL;
+            return;
+        }
+
+        $plaintext = $this->decryptRemoteFile($target);
+        $toAdd = CliHacker::prompt("Text to append to {$target}");
+        if ($toAdd === '') {
+            echo CliHacker::style('Nothing to append. Cancelled.', 'yellow') . PHP_EOL;
+            return;
+        }
+
+        $updatedPlain = rtrim($plaintext, "\r\n") . "\n\n================\n\n{$toAdd}\n";
+        $this->requirePassword(false);
+        $encrypted = Crypto::encrypt($updatedPlain, (string) $this->masterPassword);
+        $this->storeRemoteFile($target, $encrypted);
+
+        echo CliHacker::style("Done! {$target} updated on Google Drive.", 'green+bold') . PHP_EOL;
+
+        $this->syncLocalCopyAfterRemoteEdit($target, $updatedPlain);
+    }
+
+    public function encryptAndPush(?string $relativePath = null, bool $promptDelete = true): void
+    {
+        $target = $relativePath ?? $this->activeFile;
+        if ($target === null) {
+            echo CliHacker::style('No active file selected.', 'red') . PHP_EOL;
+            return;
+        }
+
+        if (!$this->confirmOfflinePushIfNeeded()) {
+            return;
+        }
+
+        if (!$this->safeLocalExists($target)) {
+            $conflict = null;
+            try {
+                $conflict = $this->vault->findCaseConflict($target);
+            } catch (\InvalidArgumentException) {
+            }
+            if ($conflict !== null) {
+                echo CliHacker::style(
+                    "Local file vault/{$target} does not exist (found differently-cased vault/{$conflict}).",
+                    'yellow'
+                ) . PHP_EOL;
+            } else {
+                echo CliHacker::style("Local file vault/{$target} does not exist.", 'red') . PHP_EOL;
+            }
+            return;
+        }
+
+        $plaintext = $this->vault->readFile($target);
+        if (Crypto::isEncrypted($plaintext)) {
+            echo CliHacker::style("Warning: vault/{$target} already starts with an MEA2 header.", 'yellow+bold') . PHP_EOL;
+            if (!CliHacker::confirm('Encrypt it again anyway?', false)) {
+                echo CliHacker::style('Skipped.', 'yellow') . PHP_EOL;
+                return;
+            }
+        }
+
+        $this->requirePassword(true);
+        echo CliHacker::style("Encrypting and uploading {$target}...", 'cyan') . PHP_EOL;
+        $encrypted = Crypto::encrypt($plaintext, (string) $this->masterPassword);
+        $this->storeRemoteFile($target, $encrypted);
+
+        echo CliHacker::style("Encrypted and pushed {$target} to Google Drive.", 'green+bold') . PHP_EOL;
+
+        if ($promptDelete && CliHacker::confirm("Securely delete local plaintext vault/{$target}?", false)) {
+            $this->vault->secureDelete($target);
+            echo CliHacker::style("Securely deleted vault/{$target}.", 'green') . PHP_EOL;
+        }
+    }
+
+    public function encryptAndPushAll(): void
+    {
+        if (!$this->confirmOfflinePushIfNeeded()) {
+            return;
+        }
+
+        $localFiles = $this->vault->listFiles();
+        if (empty($localFiles)) {
+            echo CliHacker::style('No local files found in vault/.', 'yellow') . PHP_EOL;
+            return;
+        }
+
+        echo 'Local files in vault/:' . PHP_EOL;
+        foreach ($localFiles as $path) {
+            $tag = isset($this->remoteFiles[$path]) ? 'update' : 'new';
+            echo "  - {$path} ({$tag})" . PHP_EOL;
+        }
+
+        if (!CliHacker::confirm('Encrypt and push ALL listed files to Google Drive?', false)) {
+            echo CliHacker::style('Cancelled.', 'yellow') . PHP_EOL;
+            return;
+        }
+
+        $this->requirePassword(true);
+        $pushed = [];
+
+        foreach ($localFiles as $path) {
+            $plaintext = $this->vault->readFile($path);
+            if (Crypto::isEncrypted($plaintext)) {
+                echo CliHacker::style("  [WARN] {$path} already looks MEA2-encrypted.", 'yellow') . PHP_EOL;
+                if (!CliHacker::confirm("  Encrypt {$path} again anyway?", false)) {
+                    echo CliHacker::style("  [SKIP] {$path}", 'dim') . PHP_EOL;
+                    continue;
+                }
+            }
+
+            $encrypted = Crypto::encrypt($plaintext, (string) $this->masterPassword);
+            $this->storeRemoteFile($path, $encrypted);
+            $pushed[] = $path;
+            echo CliHacker::style("  [OK] {$path}", 'green') . PHP_EOL;
+        }
+
+        echo CliHacker::style('Pushed ' . count($pushed) . ' file(s) to Google Drive.', 'green+bold') . PHP_EOL;
+
+        if (!empty($pushed) && CliHacker::confirm('Securely delete all pushed local plaintext files from vault/?', false)) {
+            foreach ($pushed as $path) {
+                $this->vault->secureDelete($path);
+            }
+            echo CliHacker::style('Securely deleted ' . count($pushed) . ' local plaintext file(s).', 'green') . PHP_EOL;
+        }
+    }
+
+    public function totp(): void
+    {
+        if (isset($this->remoteFiles[self::OTP_FILE])) {
+            $raw = $this->decryptRemoteFile(self::OTP_FILE);
+            echo CliHacker::style('Loaded encrypted ' . self::OTP_FILE . ' from Google Drive (in memory).', 'dim') . PHP_EOL . PHP_EOL;
+        } elseif ($this->vault->exists(self::OTP_FILE)) {
+            echo CliHacker::style('Note: ' . self::OTP_FILE . ' is not encrypted on Drive yet; reading local vault/' . self::OTP_FILE . '.', 'yellow') . PHP_EOL . PHP_EOL;
+            $raw = $this->vault->readFile(self::OTP_FILE);
+        } else {
+            echo CliHacker::style('Missing ' . self::OTP_FILE . ' (not found on Drive or in vault/).', 'red') . PHP_EOL;
+            return;
+        }
+
+        $secrets = json_decode($raw, true);
+        if (!is_array($secrets)) {
+            echo CliHacker::style('Invalid JSON in ' . self::OTP_FILE . ': ' . json_last_error_msg(), 'red') . PHP_EOL;
+            return;
+        }
+
+        $clock = new InternalClock();
+        foreach ($secrets as $provider => $secret) {
+            if (!is_string($secret) || $secret === '') {
+                continue;
+            }
+            $otp = TOTP::createFromSecret($secret, $clock);
+            $period = $otp->getPeriod();
+            $timecode = (int) floor(time() / $period);
+            $nextOtpAt = ($timecode + 1) * $period;
+            $remainingTime = $nextOtpAt - time();
+            $currentOtp = $otp->now();
+            $nextOtp = $otp->at($nextOtpAt);
+
+            echo CliHacker::style("{$provider}:", 'green+bold')
+                . CliHacker::style(" {$currentOtp}", 'cyan+bold')
+                . CliHacker::style(" (expires in {$remainingTime}s, next: {$nextOtp})", 'red')
+                . PHP_EOL;
+        }
+    }
+
+    private function ensureValidActiveFile(): void
+    {
+        $all = $this->getAllFiles();
+        if ($this->activeFile !== null && isset($all[$this->activeFile])) {
+            return;
+        }
+
+        if (isset($all[__DEFAULT_FILE__])) {
+            $this->activeFile = __DEFAULT_FILE__;
+        } else {
+            $keys = array_keys($all);
+            $this->activeFile = $keys[0] ?? null;
+        }
+    }
+
+    private function confirmOfflinePushIfNeeded(): bool
+    {
+        if ($this->remoteSynced) {
+            return true;
+        }
+
+        echo CliHacker::style(
+            'Warning: Google Drive was not synced cleanly. Pushing now could create duplicate files on Drive.',
+            'yellow+bold'
+        ) . PHP_EOL;
+
+        return CliHacker::confirm('Continue pushing while Drive sync is offline?', false);
+    }
+
+    private function safeLocalExists(string $relativePath): bool
+    {
+        try {
+            return $this->vault->exists($relativePath);
+        } catch (\InvalidArgumentException) {
+            return false;
+        }
+    }
+
+    private function validateDownloadTarget(string $relativePath, bool $compact = false): bool
+    {
+        try {
+            $this->vault->resolvePath($relativePath);
+        } catch (\InvalidArgumentException $e) {
+            $prefix = $compact ? '  [SKIP] ' : '';
+            echo CliHacker::style("{$prefix}{$relativePath}: invalid local vault path ({$e->getMessage()})", 'yellow') . PHP_EOL;
+            return false;
+        }
+
+        $conflict = $this->vault->findCaseConflict($relativePath);
+        if ($conflict !== null) {
+            $prefix = $compact ? '  [SKIP] ' : '';
+            echo CliHacker::style(
+                "{$prefix}{$relativePath}: case conflict with existing local file vault/{$conflict} (APFS is case-insensitive).",
+                'yellow'
+            ) . PHP_EOL;
+            return false;
+        }
+
+        return true;
+    }
+
+    private function syncLocalCopyAfterRemoteEdit(string $target, #[\SensitiveParameter] string $content): void
+    {
+        try {
+            $this->vault->resolvePath($target);
+        } catch (\InvalidArgumentException) {
+            return;
+        }
+
+        $conflict = $this->vault->findCaseConflict($target);
+        if ($conflict !== null) {
+            echo CliHacker::style(
+                "Note: Local file vault/{$conflict} differs only by case from {$target}; leaving local copy untouched.",
+                'yellow'
+            ) . PHP_EOL;
+            return;
+        }
+
+        if (!$this->vault->exists($target)) {
+            return;
+        }
+
+        while (true) {
+            $choice = strtolower(CliHacker::prompt(
+                "Local vault/{$target} exists: (u) update, (d) securely delete, (k) keep untouched",
+                'u'
+            ));
+
+            if ($choice === '' || $choice === 'k' || $choice === 'keep') {
+                echo CliHacker::style("Local vault/{$target} left untouched.", 'dim') . PHP_EOL;
+                return;
+            }
+            if ($choice === 'u' || $choice === 'update') {
+                $this->vault->writeFile($target, $content, 0600);
+                echo CliHacker::style("Local vault/{$target} updated.", 'green') . PHP_EOL;
+                return;
+            }
+            if ($choice === 'd' || $choice === 'delete') {
+                $this->vault->secureDelete($target);
+                echo CliHacker::style("Local vault/{$target} securely deleted.", 'green') . PHP_EOL;
+                return;
+            }
+
+            echo CliHacker::style('Please enter u, d, or k.', 'red') . PHP_EOL;
+        }
+    }
+
+    private function cacheKey(DriveFile $file): string
+    {
+        return (string) $file->getId() . ':' . (string) $file->getModifiedTime();
+    }
+
+    private function decryptRemoteFile(string $relativePath): string
+    {
+        $file = $this->remoteFiles[$relativePath];
+        $key = $this->cacheKey($file);
+
+        if (!isset($this->remoteContentCache[$key])) {
+            echo CliHacker::style("Downloading {$relativePath} from Google Drive...", 'dim') . PHP_EOL;
+            $this->remoteContentCache[$key] = $this->drive->downloadFile((string) $file->getId());
+        }
+
+        $ciphertext = $this->remoteContentCache[$key];
+        $this->requirePassword(false);
+
+        try {
+            // Pass $this->masterPassword directly (avoid extra local refcount before clearPassword).
+            return Crypto::decrypt($ciphertext, (string) $this->masterPassword);
+        } catch (\Throwable $e) {
+            if ($e->getCode() === Crypto::ERR_AUTH_FAILED) {
+                $this->clearPassword();
+            }
+            throw $e;
+        }
+    }
+
+    private function storeRemoteFile(string $relativePath, string $encrypted): DriveFile
+    {
+        $existing = $this->remoteFiles[$relativePath] ?? null;
+        $oldKey = $existing !== null ? $this->cacheKey($existing) : null;
+
+        $saved = $this->drive->upsertFile($relativePath, $encrypted, $existing);
+        $newKey = $this->cacheKey($saved);
+
+        if ($oldKey !== null && $oldKey !== $newKey) {
+            unset($this->remoteContentCache[$oldKey]);
+        }
+
+        $this->remoteFiles[$relativePath] = $saved;
+        $this->remoteContentCache[$newKey] = $encrypted;
+        ksort($this->remoteFiles, SORT_STRING);
+
+        return $saved;
+    }
+}

@@ -9,3 +9,7 @@
 /.idea
 /.vscode
 /backuptogdrive.php
+/vault/
+/keys/
+*.decrypted.*
+*.enc

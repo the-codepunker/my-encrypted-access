@@ -1,7 +1,7 @@
 {
     "name": "codepunker/my_encrypted_access",
     "description": "A small cli client that encrypts and searches inside files in Google Drive.",
-    "version": "0.2.5",
+    "version": "0.3.0",
     "readme": "README.md",
     "license": "MIT",
     "authors": [
@@ -12,6 +12,7 @@
         }
     ],
     "require": {
+        "ext-sodium": "*",
         "google/apiclient": "^2.20",
         "php-school/cli-menu": "^4.5",
         "spomky-labs/otphp": "^11.5"
