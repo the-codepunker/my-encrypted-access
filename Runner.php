@@ -54,6 +54,17 @@ class Runner
         return $this->remoteSynced;
     }
 
+    public function isUnlocked(): bool
+    {
+        return $this->masterPassword !== null;
+    }
+
+    public function lockVault(): void
+    {
+        $this->clearPassword();
+        echo CliHacker::style('Vault locked. Master password cleared from memory.', 'green+bold') . PHP_EOL;
+    }
+
     public function requirePassword(bool $confirmIfNew = false): string
     {
         if ($this->masterPassword !== null) {
@@ -146,19 +157,91 @@ class Runner
         $this->activeFile = $relativePath;
     }
 
-    public function getSummaryLine(): string
+    /**
+     * @return array<string, array{status: string, modified: ?string}>
+     */
+    public function getAllFileDetails(): array
+    {
+        $all = $this->getAllFiles();
+        $details = [];
+
+        foreach ($all as $path => $status) {
+            $modified = null;
+            if (isset($this->remoteFiles[$path])) {
+                $rawTime = $this->remoteFiles[$path]->getModifiedTime();
+                if (is_string($rawTime) && strlen($rawTime) >= 10) {
+                    $modified = substr($rawTime, 0, 10);
+                }
+            }
+            $details[$path] = [
+                'status' => $status,
+                'modified' => $modified,
+            ];
+        }
+
+        return $details;
+    }
+
+    /**
+     * @return list<string>
+     */
+    public function getSummaryLines(): array
     {
         $all = $this->getAllFiles();
         $localCount = count($this->vault->listFiles());
         $remoteCount = count($this->remoteFiles);
-        $offlineTag = $this->remoteSynced ? '' : ' [DRIVE OFFLINE]';
 
         if ($this->activeFile === null) {
-            return "Active: (none) | Vault: {$localCount} local, {$remoteCount} remote{$offlineTag}";
+            $line1 = "\033[2mActive:\033[0m (none)";
+        } else {
+            $status = $all[$this->activeFile] ?? 'missing';
+            $badge = self::statusBadge($status, true);
+            $line1 = "\033[2mActive:\033[0m \033[1m{$this->activeFile}\033[0m  {$badge}";
         }
 
-        $status = $all[$this->activeFile] ?? 'missing';
-        return "Active: {$this->activeFile} [{$status}] | Vault: {$localCount} local, {$remoteCount} remote{$offlineTag}";
+        $localPart = $localCount === 0
+            ? "\033[32m◇\033[0m 0 local"
+            : "\033[33m◆\033[0m {$localCount} local";
+        $remotePart = "\033[36m◈\033[0m {$remoteCount} remote";
+        $lockPart = $this->isUnlocked()
+            ? "\033[32m✓ UNLOCKED\033[0m"
+            : "\033[31m■ LOCKED\033[0m";
+        $offlinePart = $this->remoteSynced
+            ? ''
+            : "  \033[2m│\033[0m  \033[1;31m▲ DRIVE OFFLINE\033[0m";
+
+        $line2 = "\033[2mVault:\033[0m  {$localPart}  \033[2m·\033[0m  {$remotePart}  \033[2m│\033[0m  {$lockPart}{$offlinePart}";
+
+        return [$line1, $line2];
+    }
+
+    public function getSummaryLine(): string
+    {
+        $plain = implode(' | ', $this->getSummaryLines());
+        return (string) preg_replace('/\x1b[^m]*m/', '', $plain);
+    }
+
+    /**
+     * Uses foreground-only reset (\033[39m) when colored so CliMenu's
+     * inverted selection highlight (\033[7m) stays intact across the full row.
+     */
+    public static function statusBadge(string $status, bool $colored = true): string
+    {
+        if (!$colored) {
+            return match ($status) {
+                'synced'     => '● synced',
+                'local only' => '▲ local only',
+                'drive only' => '○ drive only',
+                default      => $status,
+            };
+        }
+
+        return match ($status) {
+            'synced'     => "\033[32m●\033[39m synced",
+            'local only' => "\033[33m▲\033[39m local only",
+            'drive only' => "\033[36m○\033[39m drive only",
+            default      => $status,
+        };
     }
 
     public function decryptAndSearch(): void
@@ -219,7 +302,15 @@ class Runner
                 }
             }
 
-            echo CliHacker::style(($i + 1) . ': ' . $line, 'green+bold') . PHP_EOL;
+            $highlighted = preg_replace_callback(
+                $pattern,
+                static fn (array $m): string => CliHacker::style($m[0], 'black+bg_yellow+bold'),
+                $line
+            );
+
+            echo CliHacker::style(($i + 1) . ': ', 'dim')
+                . (is_string($highlighted) ? $highlighted : CliHacker::style($line, 'green+bold'))
+                . PHP_EOL;
 
             for ($j = $i + 1; $j <= $end; $j++) {
                 if (trim($lines[$j]) !== '') {
@@ -517,23 +608,66 @@ class Runner
             return;
         }
 
+        if ($secrets === []) {
+            echo CliHacker::style('No TOTP entries found in ' . self::OTP_FILE . '.', 'yellow') . PHP_EOL;
+            return;
+        }
+
         $clock = new InternalClock();
+        $now = time();
+        $maxLabelLen = 0;
+        foreach (array_keys($secrets) as $provider) {
+            $maxLabelLen = max($maxLabelLen, mb_strwidth((string) $provider));
+        }
+        $labelWidth = min(max($maxLabelLen, 8), 28);
+
+        echo CliHacker::style(
+            str_pad('PROVIDER', $labelWidth) . '  CODE    EXPIRES        NEXT',
+            'bold+dim'
+        ) . PHP_EOL;
+        echo CliHacker::style(str_repeat('─', $labelWidth + 32), 'dim') . PHP_EOL;
+
         foreach ($secrets as $provider => $secret) {
-            if (!is_string($secret) || $secret === '') {
+            $providerLabel = str_pad((string) $provider, $labelWidth);
+            if (!is_string($secret) || trim($secret) === '') {
+                echo CliHacker::style($providerLabel, 'green+bold')
+                    . '  '
+                    . CliHacker::style('[ERR] empty or non-string secret', 'red')
+                    . PHP_EOL;
                 continue;
             }
-            $otp = TOTP::createFromSecret($secret, $clock);
-            $period = $otp->getPeriod();
-            $timecode = (int) floor(time() / $period);
-            $nextOtpAt = ($timecode + 1) * $period;
-            $remainingTime = $nextOtpAt - time();
-            $currentOtp = $otp->now();
-            $nextOtp = $otp->at($nextOtpAt);
 
-            echo CliHacker::style("{$provider}:", 'green+bold')
-                . CliHacker::style(" {$currentOtp}", 'cyan+bold')
-                . CliHacker::style(" (expires in {$remainingTime}s, next: {$nextOtp})", 'red')
-                . PHP_EOL;
+            try {
+                $cleanSecret = preg_replace('/\s+/', '', $secret) ?? $secret;
+                $otp = TOTP::createFromSecret($cleanSecret, $clock);
+                $period = $otp->getPeriod();
+                $timecode = (int) floor($now / $period);
+                $nextOtpAt = ($timecode + 1) * $period;
+                $remainingTime = max(0, $nextOtpAt - $now);
+                $currentOtp = $otp->at($now);
+                $nextOtp = $otp->at($nextOtpAt);
+
+                $filled = (int) round(($remainingTime / $period) * 10);
+                $filled = max(0, min(10, $filled));
+                $bar = str_repeat('█', $filled) . str_repeat('░', 10 - $filled);
+                $barStyle = $remainingTime > 10 ? 'green' : ($remainingTime >= 6 ? 'yellow' : 'red');
+
+                echo CliHacker::style($providerLabel, 'green+bold')
+                    . '  '
+                    . CliHacker::style($currentOtp, 'cyan+bold')
+                    . '  '
+                    . CliHacker::style($bar, $barStyle)
+                    . ' '
+                    . CliHacker::style(str_pad("{$remainingTime}s", 3, ' ', STR_PAD_LEFT), $barStyle)
+                    . '  '
+                    . CliHacker::style($nextOtp, 'dim')
+                    . PHP_EOL;
+            } catch (\Throwable $e) {
+                echo CliHacker::style($providerLabel, 'green+bold')
+                    . '  '
+                    . CliHacker::style('[ERR] ' . $e->getMessage(), 'red')
+                    . PHP_EOL;
+            }
         }
     }
 

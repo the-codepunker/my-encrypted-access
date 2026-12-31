@@ -5,13 +5,14 @@ declare(strict_types=1);
 use Codepunker\Cli\CliHacker;
 use Codepunker\Cli\Editor;
 use Codepunker\Cli\Runner;
+use Codepunker\Cli\ThinFrameMenu;
 use Codepunker\GoogleDrive\GoogleDriveAuthenticator;
 use Codepunker\GoogleDrive\GoogleDriveInteractor;
 use Codepunker\Vault\VaultManager;
 use Google\Service\Drive;
 use PhpSchool\CliMenu\Builder\CliMenuBuilder;
 use PhpSchool\CliMenu\CliMenu;
-use PhpSchool\CliMenu\MenuItem\AsciiArtItem;
+use PhpSchool\CliMenu\Util\StringUtil;
 
 (php_sapi_name() === 'cli' && stripos(PHP_OS, 'winnt') === false) or die("cli on *nix only\n");
 
@@ -103,7 +104,9 @@ $termWidth = static function (): int {
     return $cols > 20 ? $cols : 100;
 };
 
-$runAction = static function (CliMenu $menu, callable $action, bool $rebuild): void {
+$runAction = static function (CliMenu $menu, callable $action, bool $rebuild) use ($runner): void {
+    $wasUnlocked = $runner->isUnlocked();
+
     CliHacker::withCookedTerminal(static function () use ($action): void {
         try {
             $action();
@@ -113,60 +116,114 @@ $runAction = static function (CliMenu $menu, callable $action, bool $rebuild): v
         CliHacker::pause();
     });
 
-    if ($rebuild) {
+    if ($rebuild || $wasUnlocked !== $runner->isUnlocked()) {
         $menu->close();
     } else {
         $menu->redraw(true);
     }
 };
 
+$bannerLines = [
+    "\033[1;36m>\033[5m_\033[25m\033[0m  \033[1mCODEPUNKER\033[0m",
+    "\033[2mMy Encrypted Access\033[0m",
+];
+
+$formatFileLabel = static function (string $path, bool $isActive, string $status, ?string $modified, int $nameWidth): string {
+    $marker = $isActive ? '* ' : '  ';
+    $displayPath = $path;
+    if (mb_strwidth($displayPath) > $nameWidth) {
+        $displayPath = mb_strimwidth($displayPath, 0, $nameWidth - 3) . '...';
+    }
+    $paddedPath = $displayPath . str_repeat(' ', max(0, $nameWidth - mb_strwidth($displayPath)));
+    $badge = Runner::statusBadge($status, true);
+    $badgeWidth = mb_strwidth(StringUtil::stripAnsiEscapeSequence($badge));
+    $paddedBadge = $badge . str_repeat(' ', max(0, 12 - $badgeWidth));
+    $date = $modified ?? '—';
+
+    return "{$marker}{$paddedPath}  {$paddedBadge}  {$date}";
+};
+
 $screen = 'main';
 
 while ($screen !== null) {
+    $menuWidth = min(max($termWidth() - 6, 48), 148);
+
     $builder = (new CliMenuBuilder(CliHacker::terminal()))
-        ->setWidth($termWidth())
+        ->setMarginAuto()
+        ->setWidth($menuWidth)
+        ->setPadding(1, 3)
+        ->setBorder(0)
         ->setBackgroundColour('default')
         ->setForegroundColour('default')
-        ->setPadding(1)
-        ->setMargin(5)
-        ->setTitleSeparator('- ')
+        ->setTitleSeparator('─')
         ->disableDefaultItems()
-        ->addAsciiArt(file_get_contents(__DIR__ . '/asciilogo.txt') ?: '', AsciiArtItem::POSITION_CENTER)
-        ->addLineBreak('-');
+        ->addMenuItem(ThinFrameMenu::centeredBannerItem($bannerLines))
+        ->addLineBreak('─');
 
     if ($screen === 'main') {
+        $builder->enableAutoShortcuts();
+
+        foreach ($runner->getSummaryLines() as $summaryLine) {
+            $builder->addMenuItem(ThinFrameMenu::styledStaticItem($summaryLine));
+        }
+
         $builder
-            ->addStaticItem($runner->getSummaryLine())
-            ->addLineBreak('-')
-            ->addItem('Select Active File...', static function (CliMenu $menu) use (&$screen): void {
+            ->addLineBreak('─')
+            ->addItem('[F] Select Active File...', static function (CliMenu $menu) use (&$screen): void {
                 $screen = 'select_file';
                 $menu->close();
             })
-            ->addItem('Decrypt & Search Active File', static function (CliMenu $menu) use ($runAction, $runner): void {
+            ->addItem('[S] Decrypt & Search Active File', static function (CliMenu $menu) use ($runAction, $runner): void {
                 $runAction($menu, static fn () => $runner->decryptAndSearch(), false);
             })
-            ->addItem('Open & Edit Active File in Vim', static function (CliMenu $menu) use ($runAction, $runner): void {
+            ->addItem('[V] Open & Edit Active File in Vim', static function (CliMenu $menu) use ($runAction, $runner): void {
                 $runAction($menu, static fn () => $runner->openInEditor(), true);
+            })
+            ->addItem('[T] TOTP Authenticator', static function (CliMenu $menu) use ($runAction, $runner): void {
+                $runAction($menu, static fn () => $runner->totp(), false);
+            });
+
+        if ($runner->isUnlocked()) {
+            $builder->addItem('[X] Lock Vault (Clear Password)', static function (CliMenu $menu) use ($runAction, $runner): void {
+                $runAction($menu, static fn () => $runner->lockVault(), true);
+            });
+        }
+
+        $builder
+            ->addLineBreak('─')
+            ->addItem('Sync & Backup...', static function (CliMenu $menu) use (&$screen): void {
+                $screen = 'sync';
+                $menu->close();
+            })
+            ->addLineBreak('─')
+            ->addItem('[Q] Exit', static function (CliMenu $menu) use (&$screen): void {
+                $screen = null;
+                $menu->close();
+            });
+    } elseif ($screen === 'sync') {
+        $builder->addStaticItem('Sync & Backup');
+
+        foreach ($runner->getSummaryLines() as $summaryLine) {
+            $builder->addMenuItem(ThinFrameMenu::styledStaticItem($summaryLine));
+        }
+
+        $builder
+            ->addLineBreak('─')
+            ->addItem('Encrypt & Push Active File to Drive', static function (CliMenu $menu) use ($runAction, $runner): void {
+                $runAction($menu, static fn () => $runner->encryptAndPush(), true);
             })
             ->addItem('Decrypt & Download Active File to vault/', static function (CliMenu $menu) use ($runAction, $runner): void {
                 $runAction($menu, static fn () => $runner->decryptAndDownload(), true);
             })
             ->addItem('Append Entry to Active File', static function (CliMenu $menu) use ($runAction, $runner): void {
-                $runAction($menu, static fn () => $runner->appendToActiveFile(), false);
+                $runAction($menu, static fn () => $runner->appendToActiveFile(), true);
             })
-            ->addLineBreak('-')
-            ->addItem('Encrypt & Push Active File to Drive', static function (CliMenu $menu) use ($runAction, $runner): void {
-                $runAction($menu, static fn () => $runner->encryptAndPush(), true);
-            })
+            ->addLineBreak('─')
             ->addItem('Encrypt & Push ALL Local vault/ Files to Drive', static function (CliMenu $menu) use ($runAction, $runner): void {
                 $runAction($menu, static fn () => $runner->encryptAndPushAll(), true);
             })
             ->addItem('Decrypt & Download ALL Drive Files to vault/', static function (CliMenu $menu) use ($runAction, $runner): void {
                 $runAction($menu, static fn () => $runner->decryptAndDownloadAll(), true);
-            })
-            ->addLineBreak('-')
-            ->addItem('TOTP Authenticator', static function (CliMenu $menu) use ($runAction, $runner): void {
-                $runAction($menu, static fn () => $runner->totp(), false);
             })
             ->addItem('Refresh Drive File List', static function (CliMenu $menu) use ($runAction, $runner): void {
                 $runAction($menu, static function () use ($runner): void {
@@ -174,25 +231,31 @@ while ($screen !== null) {
                     echo CliHacker::style('Drive file list refreshed.', 'green+bold') . PHP_EOL;
                 }, true);
             })
-            ->addLineBreak('-')
-            ->addItem('Exit', static function (CliMenu $menu) use (&$screen): void {
-                $screen = null;
+            ->addLineBreak('─')
+            ->addItem('Back to Main Menu', static function (CliMenu $menu) use (&$screen): void {
+                $screen = 'main';
                 $menu->close();
             });
     } elseif ($screen === 'select_file') {
-        $allFiles = $runner->getAllFiles();
+        $details = $runner->getAllFileDetails();
         $activeFile = $runner->getActiveFile();
 
         $builder
             ->addStaticItem('Select Active Vault File')
-            ->addLineBreak('-');
+            ->addLineBreak('─');
 
-        if (empty($allFiles)) {
+        if (empty($details)) {
             $builder->addStaticItem('(No files found locally in vault/ or on Google Drive)');
         } else {
-            foreach ($allFiles as $path => $status) {
-                $prefix = ($path === $activeFile) ? '* ' : '  ';
-                $label = "{$prefix}{$path}  [{$status}]";
+            $maxNameLen = 12;
+            foreach (array_keys($details) as $path) {
+                $maxNameLen = max($maxNameLen, mb_strwidth($path));
+            }
+            $maxNameCap = max(24, min(96, $menuWidth - 46));
+            $nameWidth = min($maxNameLen, $maxNameCap);
+
+            foreach ($details as $path => $info) {
+                $label = $formatFileLabel($path, $path === $activeFile, $info['status'], $info['modified'], $nameWidth);
                 $builder->addItem($label, static function (CliMenu $menu) use ($runner, $path, &$screen): void {
                     $runner->setActiveFile($path);
                     $screen = 'main';
@@ -202,7 +265,7 @@ while ($screen !== null) {
         }
 
         $builder
-            ->addLineBreak('-')
+            ->addLineBreak('─')
             ->addItem('Back to Main Menu', static function (CliMenu $menu) use (&$screen): void {
                 $screen = 'main';
                 $menu->close();
@@ -212,7 +275,7 @@ while ($screen !== null) {
         continue;
     }
 
-    $menu = $builder->build();
+    $menu = ThinFrameMenu::fromMenu($builder->build(), "\033[36m");
     try {
         $menu->open();
     } catch (RuntimeException $e) {

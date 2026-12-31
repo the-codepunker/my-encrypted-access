@@ -66,11 +66,13 @@ class Editor
             ? $this->editorCommand
             : [
                 self::resolveVimBinary(),
+                '-N',
                 '-u', 'NONE',
                 '-n',
                 '-i', 'NONE',
                 '-c', 'syntax on',
                 '-c', 'set nobackup nowritebackup noundofile noswapfile',
+                '-c', 'set number incsearch hlsearch ignorecase smartcase mouse=a',
             ];
 
         $oldUmask = umask(0077);

@@ -19,13 +19,15 @@ class CliHacker
     public static function style(string $str, string $style): string
     {
         $ansiCodes = [
-            'off'    => 0,
-            'bold'   => 1,
-            'dim'    => 2,
-            'red'    => 31,
-            'green'  => 32,
-            'yellow' => 33,
-            'cyan'   => 36,
+            'off'       => 0,
+            'bold'      => 1,
+            'dim'       => 2,
+            'black'     => 30,
+            'red'       => 31,
+            'green'     => 32,
+            'yellow'    => 33,
+            'cyan'      => 36,
+            'bg_yellow' => 43,
         ];
 
         $ansiStr = '';
